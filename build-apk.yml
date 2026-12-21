@@ -1,0 +1,102 @@
+name: Build Android APK
+
+# Runs on every push, and can also be started by hand from the "Actions" tab.
+on:
+  push:
+  workflow_dispatch:
+
+env:
+  GODOT_VERSION: "4.4.1"
+
+jobs:
+  apk:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out the project
+        uses: actions/checkout@v4
+
+      - name: Unpack the project if it was uploaded as a ZIP file
+        run: |
+          if [ ! -f project.godot ]; then
+            z="$(ls ./*.zip | head -n1)"
+            echo "Unpacking $z"
+            unzip -q "$z" -d _unzipped
+            proj="$(dirname "$(find _unzipped -name project.godot | head -n1)")"
+            cp -a "$proj"/. .
+          fi
+          ls
+
+      - name: Install Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install the Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: >-
+            platform-tools
+            build-tools;34.0.0
+            build-tools;35.0.1
+            platforms;android-34
+            platforms;android-35
+            cmdline-tools;latest
+            cmake;3.10.2.4988404
+            ndk;23.2.8568313
+
+      - name: Install Godot and its export templates
+        run: |
+          set -e
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          wget -q "$base/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          wget -q "$base/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -q "Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          sudo mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" /usr/local/bin/godot
+          mkdir -p "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
+          unzip -q "Godot_v${GODOT_VERSION}-stable_export_templates.tpz" -d templates_tmp
+          mv templates_tmp/templates/* "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable/"
+          godot --version
+
+      - name: Tell Godot where the Android SDK and Java are
+        run: |
+          set -e
+          mkdir -p "$HOME/.config/godot"
+          cat > "$HOME/.config/godot/editor_settings-4.4.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+          export/android/android_sdk_path = "${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          export/android/java_sdk_path = "${JAVA_HOME}"
+          EOF
+          cat "$HOME/.config/godot/editor_settings-4.4.tres"
+
+      - name: Create a debug signing key
+        run: |
+          set -e
+          keytool -keyalg RSA -genkeypair -alias androiddebugkey -keypass android \
+            -keystore "$RUNNER_TEMP/debug.keystore" -storepass android \
+            -dname "CN=Android Debug,O=Android,C=US" -validity 9999 -deststoretype pkcs12
+          echo "GODOT_ANDROID_KEYSTORE_DEBUG_PATH=$RUNNER_TEMP/debug.keystore" >> "$GITHUB_ENV"
+          echo "GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey" >> "$GITHUB_ENV"
+          echo "GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android" >> "$GITHUB_ENV"
+
+      - name: Import the assets
+        run: |
+          # The first import can crash on exit on some runners; the second run finishes the job.
+          godot --headless --path . --import || true
+          godot --headless --path . --import
+
+      - name: Export the APK
+        run: |
+          mkdir -p build
+          godot --headless --path . --export-debug "Android" build/TurboArena.apk
+          ls -lh build
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: TurboArena-apk
+          path: build/TurboArena.apk
+          if-no-files-found: error
